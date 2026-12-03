@@ -33,7 +33,7 @@ use crate::{RopeSlice, Syntax, Tendril};
 ///
 /// Tables (`@conceal.table`) have their columns lined up: the cells of a column are padded
 /// to the widest one as it is displayed, after its own markup is hidden. See
-/// [`table_conceals`].
+/// `table_conceals`.
 pub fn conceal_ranges(
     syntax: &Syntax,
     text: RopeSlice,
@@ -74,7 +74,7 @@ pub struct Concealed {
 
 /// The rows drawn below a table row whose cells are wrapped to fit the view: the rest of
 /// each cell's text, below its first line, and the bars between the cells. See
-/// [`table_conceals`].
+/// `table_conceals`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableRowLines {
     /// The document line of the table row.
@@ -113,7 +113,7 @@ struct QueryMatches<'tree> {
 /// [`conceal_ranges`], along with the images (`@conceal.image`) on the lines.
 ///
 /// `width` is how many columns a line can take before it is soft-wrapped, `None` without
-/// soft-wrap: a table wider than that has its cells wrapped, see [`table_conceals`].
+/// soft-wrap: a table wider than that has its cells wrapped, see `table_conceals`.
 pub fn conceal(
     syntax: &Syntax,
     text: RopeSlice,
