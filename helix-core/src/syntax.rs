@@ -1362,20 +1362,29 @@ impl FoldQuery {
 ///   visible, for tokens such as list markers that include the space after them.
 /// * `(#set! conceal.trailing-whitespace)` hides the spaces and tabs after the node too,
 ///   for markers such as `#` whose following space is not part of any node.
+/// * `(#set! conceal.repeat)` repeats the replacement at the start of every row the line
+///   is soft-wrapped into, for markers such as a block quote's `│` that frame the text. It
+///   has an effect only before an `@conceal.indent` node, see below.
 ///
 /// A node captured as `@conceal.table` is a table whose columns are lined up while it is
 /// concealed, see [`crate::conceal`]. Only tree-sitter-markdown's `pipe_table` is understood.
 /// A node captured as `@conceal.image` is the path of an image that is drawn below its line
-/// while the document is concealed.
+/// while the document is concealed. A node captured as `@conceal.indent`, such as a list
+/// marker, has the rows its line is soft-wrapped into start below the text after it (it is
+/// not hidden by itself, capture it as `@conceal` as well for that). Concealed table rows
+/// are never soft-wrapped: a table wider than the view has the text of its cells wrapped
+/// inside their columns instead, or is clipped at the edge of the view.
 #[derive(Debug)]
 pub struct ConcealQuery {
     pub query: Query,
     conceal_capture: Option<Capture>,
     table_capture: Option<Capture>,
     image_capture: Option<Capture>,
+    indent_capture: Option<Capture>,
     replacements: foldhash::HashMap<Pattern, Tendril>,
     trim_whitespace: HashSet<Pattern>,
     trailing_whitespace: HashSet<Pattern>,
+    repeat: HashSet<Pattern>,
 }
 
 impl ConcealQuery {
@@ -1383,6 +1392,7 @@ impl ConcealQuery {
         let mut replacements = foldhash::HashMap::default();
         let mut trim_whitespace = HashSet::default();
         let mut trailing_whitespace = HashSet::default();
+        let mut repeat = HashSet::default();
 
         let query = Query::new(grammar, source, |pattern, predicate| match predicate {
             UserPredicate::SetProperty {
@@ -1406,6 +1416,13 @@ impl ConcealQuery {
                 trailing_whitespace.insert(pattern);
                 Ok(())
             }
+            UserPredicate::SetProperty {
+                key: "conceal.repeat",
+                val: None,
+            } => {
+                repeat.insert(pattern);
+                Ok(())
+            }
             _ => Err(InvalidPredicateError::unknown(predicate)),
         })?;
 
@@ -1413,10 +1430,12 @@ impl ConcealQuery {
             conceal_capture: query.get_capture("conceal"),
             table_capture: query.get_capture("conceal.table"),
             image_capture: query.get_capture("conceal.image"),
+            indent_capture: query.get_capture("conceal.indent"),
             query,
             replacements,
             trim_whitespace,
             trailing_whitespace,
+            repeat,
         })
     }
 
@@ -1434,6 +1453,17 @@ impl ConcealQuery {
     /// [`crate::conceal::ConcealImage`].
     pub fn is_image(&self, capture: Capture) -> bool {
         self.image_capture == Some(capture)
+    }
+
+    /// Whether a match of this query is a node that soft-wrapped rows are indented past, see
+    /// [`crate::conceal`].
+    pub fn is_indent(&self, capture: Capture) -> bool {
+        self.indent_capture == Some(capture)
+    }
+
+    /// Whether the replacement of `pattern` is repeated on soft-wrapped rows.
+    pub fn repeats(&self, pattern: Pattern) -> bool {
+        self.repeat.contains(&pattern)
     }
 
     /// The text displayed in place of the hidden text of `pattern`, empty for none.

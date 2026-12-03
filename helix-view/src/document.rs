@@ -143,6 +143,12 @@ struct ConcealCache {
     /// The document lines (end exclusive) the conceals were computed for, sorted.
     windows: Vec<std::ops::Range<usize>>,
     conceals: Vec<Conceal>,
+    /// The width lines are soft-wrapped at, `None` without soft-wrap.
+    wrap_width: Option<usize>,
+    /// How lines are soft-wrapped, sorted, see [`conceal::Concealed::wraps`].
+    wraps: Vec<helix_core::text_annotations::LineWrap>,
+    /// The rows drawn below table rows with wrapped cells, sorted.
+    table_rows: Vec<conceal::TableRowLines>,
     /// The images drawn below their lines, see [`crate::inline_image`].
     images: Vec<crate::inline_image::ImageRef>,
 }
@@ -1565,8 +1571,15 @@ impl Document {
             windows.sort_unstable_by_key(|window| window.start);
         }
 
+        // Tables wider than the soft-wrap width have their cells wrapped.
+        let text_fmt = self.text_format(view.inner_width(self), None);
+        let wrap_width = text_fmt
+            .soft_wrap
+            .then_some(text_fmt.viewport_width as usize);
+
         if let Some(cache) = self.conceals.get(&view.id) {
             if cache.version == self.version
+                && cache.wrap_width == wrap_width
                 && cache.windows == windows
                 && &cache.selection == selection
             {
@@ -1586,12 +1599,17 @@ impl Document {
         let loader = self.syn_loader.load();
         let mut conceals = Vec::new();
         let mut images = Vec::new();
+        let mut wraps = Vec::new();
+        let mut table_rows = Vec::new();
         for window in &windows {
-            let concealed = conceal::conceal(syntax, text, &loader, window.clone(), |line| {
-                revealed.iter().any(|lines| lines.contains(&line))
-            });
+            let concealed =
+                conceal::conceal(syntax, text, &loader, window.clone(), wrap_width, |line| {
+                    revealed.iter().any(|lines| lines.contains(&line))
+                });
             conceals.extend(concealed.conceals);
             images.extend(concealed.images);
+            wraps.extend(concealed.wraps);
+            table_rows.extend(concealed.table_rows);
         }
         let images = crate::inline_image::resolve(text, self.path(), &images);
         self.conceals.insert(
@@ -1601,9 +1619,27 @@ impl Document {
                 selection: selection.clone(),
                 windows,
                 conceals,
+                wrap_width,
+                wraps,
+                table_rows,
                 images,
             },
         );
+    }
+
+    /// How `view_id` soft-wraps lines while concealed, sorted. See [`Self::update_conceals`].
+    pub fn line_wraps(&self, view_id: ViewId) -> &[helix_core::text_annotations::LineWrap] {
+        self.conceals
+            .get(&view_id)
+            .map_or(&[], |cache| cache.wraps.as_slice())
+    }
+
+    /// The rows `view_id` draws below table rows whose cells are wrapped, sorted. See
+    /// [`Self::update_conceals`].
+    pub fn table_rows(&self, view_id: ViewId) -> &[conceal::TableRowLines] {
+        self.conceals
+            .get(&view_id)
+            .map_or(&[], |cache| cache.table_rows.as_slice())
     }
 
     /// The images `view_id` draws below their lines, in document order. See

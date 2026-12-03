@@ -8,9 +8,11 @@ use crate::ui::document::{LinePos, TextRenderer};
 
 pub use diagnostics::InlineDiagnostics;
 pub use images::InlineImages;
+pub use table_rows::TableRows;
 
 mod diagnostics;
 mod images;
+mod table_rows;
 
 /// Decorations are the primary mechanism for extending the text rendering.
 ///

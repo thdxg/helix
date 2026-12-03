@@ -9,23 +9,34 @@
 ((atx_h6_marker) @conceal (#set! conceal.trailing-whitespace))
 
 ; Bullets. The marker tokens include the whitespace after them, which stays visible.
-((list_marker_minus) @conceal (#set! conceal "•") (#set! conceal.trim-whitespace))
-((list_marker_plus) @conceal (#set! conceal "•") (#set! conceal.trim-whitespace))
-((list_marker_star) @conceal (#set! conceal "•") (#set! conceal.trim-whitespace))
+; A soft-wrapped list item continues below its text (`@conceal.indent`).
+((list_marker_minus) @conceal @conceal.indent (#set! conceal "•") (#set! conceal.trim-whitespace))
+((list_marker_plus) @conceal @conceal.indent (#set! conceal "•") (#set! conceal.trim-whitespace))
+((list_marker_star) @conceal @conceal.indent (#set! conceal "•") (#set! conceal.trim-whitespace))
+[
+  (list_marker_dot)
+  (list_marker_parenthesis)
+] @conceal.indent
 
 ; Task lists.
-((task_list_marker_checked) @conceal (#set! conceal "[✓]"))
+((task_list_marker_checked) @conceal @conceal.indent (#set! conceal "[✓]"))
+(task_list_marker_unchecked) @conceal.indent
 
-; Block quotes.
-((block_quote_marker) @conceal (#set! conceal "│") (#set! conceal.trim-whitespace))
-((block_continuation) @conceal
+; Block quotes. The bar is drawn again on every soft-wrapped row.
+((block_quote_marker) @conceal @conceal.indent
+  (#set! conceal "│")
+  (#set! conceal.trim-whitespace)
+  (#set! conceal.repeat))
+((block_continuation) @conceal @conceal.indent
   (#match? @conceal "^>")
   (#set! conceal "│")
-  (#set! conceal.trim-whitespace))
+  (#set! conceal.trim-whitespace)
+  (#set! conceal.repeat))
 
 ; Fenced code blocks: the fences and the language tag.
 (fenced_code_block_delimiter) @conceal
 (info_string) @conceal
 
-; Tables: the columns are lined up and the pipes drawn as box lines by the editor.
+; Tables: the columns are lined up and the pipes drawn as box lines by the editor. A table
+; wider than the view has its cells wrapped inside their columns; rows are never soft-wrapped.
 (pipe_table) @conceal.table
