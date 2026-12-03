@@ -21,10 +21,10 @@ use unicode_segmentation::{Graphemes, UnicodeSegmentation};
 
 use helix_stdx::rope::{RopeGraphemes, RopeSliceExt};
 
-use crate::graphemes::{Grapheme, GraphemeStr};
+use crate::graphemes::{grapheme_width, Grapheme, GraphemeStr};
 use crate::line_ending::LineEnding;
 use crate::syntax::Highlight;
-use crate::text_annotations::TextAnnotations;
+use crate::text_annotations::{LineWrapKind, TextAnnotations};
 use crate::{Position, RopeSlice};
 
 #[derive(Debug, Clone, Copy)]
@@ -154,6 +154,12 @@ impl<'a> GraphemeWithSource<'a> {
     }
 }
 
+fn grapheme_width_str(s: &str) -> usize {
+    UnicodeSegmentation::graphemes(s, true)
+        .map(grapheme_width)
+        .sum()
+}
+
 #[derive(Debug, Clone)]
 pub struct TextFormat {
     pub soft_wrap: bool,
@@ -223,6 +229,9 @@ pub struct DocumentFormatter<'t> {
     word_buf: Vec<GraphemeWithSource<'t>>,
     /// The index of the next grapheme that will be yielded from the `word_buf`
     word_i: usize,
+    /// How many graphemes at the start of `word_buf` are a [`LineWrapKind::Prefix`]
+    /// inserted by [`Self::wrap_word`].
+    wrap_prefix_len: usize,
 }
 
 impl<'t> DocumentFormatter<'t> {
@@ -256,6 +265,7 @@ impl<'t> DocumentFormatter<'t> {
             peeked_grapheme: None,
             word_buf: Vec::with_capacity(64),
             word_i: 0,
+            wrap_prefix_len: 0,
             line_pos: block_line_idx,
             inline_annotation_graphemes: None,
             fold_placeholder: None,
@@ -419,8 +429,22 @@ impl<'t> DocumentFormatter<'t> {
 
     /// Move a word to the next visual line
     fn wrap_word(&mut self) -> usize {
+        // A word that is wrapped again (it did not fit on the new row either) gets a new
+        // prefix.
+        self.word_buf.drain(..self.wrap_prefix_len);
+        self.wrap_prefix_len = 0;
+        let prefix = match self.annotations.line_wrap_at(self.char_pos) {
+            Some(LineWrapKind::Prefix(prefix)) => Some(prefix.as_str()),
+            _ => None,
+        }
+        .map(|prefix| (prefix, grapheme_width_str(prefix)))
+        // A prefix that leaves little room for the text is not worth it.
+        .filter(|&(_, width)| width <= self.text_fmt.viewport_width as usize / 2);
+
         // softwrap this word to the next line
-        let indent_carry_over = if let Some(indent) = self.indent_level {
+        let indent_carry_over = if let Some((_, width)) = prefix {
+            width as u16
+        } else if let Some(indent) = self.indent_level {
             if indent as u16 <= self.text_fmt.max_indent_retain {
                 indent as u16
             } else {
@@ -437,21 +461,42 @@ impl<'t> DocumentFormatter<'t> {
                 .virtual_lines_at(self.char_pos, self.visual_pos, self.line_pos);
         self.visual_pos.col = indent_carry_over as usize;
         self.visual_pos.row += 1 + virtual_lines;
+        if let Some((prefix, _)) = prefix {
+            // The prefix is yielded first, from the start of the row.
+            self.visual_pos.col = 0;
+            let highlight = self.annotations.line_wrap_highlight();
+            let mut col = 0;
+            let graphemes: Vec<_> = UnicodeSegmentation::graphemes(prefix, true)
+                .map(|g| {
+                    let grapheme = GraphemeWithSource::new(
+                        g.into(),
+                        col,
+                        self.text_fmt.tab_width,
+                        GraphemeSource::VirtualText { highlight },
+                    );
+                    col += grapheme.width();
+                    grapheme
+                })
+                .collect();
+            self.wrap_prefix_len = graphemes.len();
+            self.word_buf.splice(0..0, graphemes);
+        }
         let mut word_width = 0;
-        for grapheme in &mut self.word_buf {
-            let visual_x = self.visual_pos.col + word_width;
+        for grapheme in &mut self.word_buf[self.wrap_prefix_len..] {
+            let visual_x = indent_carry_over as usize + word_width;
             grapheme
                 .grapheme
                 .change_position(visual_x, self.text_fmt.tab_width);
             word_width += grapheme.width();
         }
         if let Some(grapheme) = &mut self.peeked_grapheme {
-            let visual_x = self.visual_pos.col + word_width;
+            let visual_x = indent_carry_over as usize + word_width;
             grapheme
                 .grapheme
                 .change_position(visual_x, self.text_fmt.tab_width);
         }
-        word_width
+        // The width from `visual_pos` to the end of the word, prefix included.
+        indent_carry_over as usize - self.visual_pos.col + word_width
     }
 
     fn peek_grapheme(&mut self, col: usize, char_pos: usize) -> Option<&GraphemeWithSource<'t>> {
@@ -468,6 +513,7 @@ impl<'t> DocumentFormatter<'t> {
 
     fn advance_to_next_word(&mut self) {
         self.word_buf.clear();
+        self.wrap_prefix_len = 0;
         let mut word_width = 0;
         let mut word_chars = 0;
 
@@ -478,7 +524,15 @@ impl<'t> DocumentFormatter<'t> {
         loop {
             let mut col = self.visual_pos.col + word_width;
             let char_pos = self.char_pos + word_chars;
+            let overflows = col >= self.text_fmt.viewport_width as usize;
+            let no_wrap = overflows
+                && matches!(
+                    self.annotations.line_wrap_at(char_pos),
+                    Some(LineWrapKind::Never)
+                );
             match col.cmp(&(self.text_fmt.viewport_width as usize)) {
+                // The line runs past the edge of the view and is clipped there.
+                _ if no_wrap => (),
                 // The EOF char and newline chars are always selectable in helix. That means
                 // that wrapping happens "too-early" if a word fits a line perfectly. This
                 // is intentional so that all selectable graphemes are always visible (and

@@ -21,7 +21,7 @@ use tree_house::tree_sitter::Node;
 use crate::graphemes::grapheme_width;
 use crate::line_ending::line_end_char_index;
 use crate::syntax::{Loader, QueryIterEvent};
-use crate::text_annotations::Conceal;
+use crate::text_annotations::{Conceal, LineWrap, LineWrapKind};
 use crate::{RopeSlice, Syntax};
 
 /// Computes the hidden text of the document `lines` (end exclusive).
@@ -64,6 +64,22 @@ pub struct Concealed {
     pub conceals: Vec<Conceal>,
     /// The images on the lines, in document order.
     pub images: Vec<ConcealImage>,
+    /// How the lines are soft-wrapped, sorted by line: concealed table rows are never
+    /// wrapped, and the wrapped rows of list items and block quotes line up below their text
+    /// (`@conceal.indent`).
+    pub wraps: Vec<LineWrap>,
+}
+
+/// What [`query_conceals`] found.
+struct QueryMatches<'tree> {
+    /// Sorted and non-overlapping.
+    conceals: Vec<Conceal>,
+    /// The tables (`@conceal.table`).
+    tables: Vec<Node<'tree>>,
+    /// Where `@conceal.indent` nodes end (char indices), unsorted, on revealed lines too.
+    indents: Vec<usize>,
+    /// Where the conceals whose replacement is repeated on wrapped rows start.
+    repeats: Vec<usize>,
 }
 
 /// [`conceal_ranges`], along with the images (`@conceal.image`) on the lines.
@@ -81,7 +97,12 @@ pub fn conceal(
     }
 
     let mut images = Vec::new();
-    let (mut conceals, tables) = query_conceals(
+    let QueryMatches {
+        mut conceals,
+        tables,
+        indents,
+        repeats,
+    } = query_conceals(
         syntax,
         text,
         loader,
@@ -90,6 +111,7 @@ pub fn conceal(
         Some(&mut images),
     );
     let mut table_extra = Vec::new();
+    let mut table_lines = Vec::new();
     for table in tables {
         table_conceals(
             syntax,
@@ -100,13 +122,103 @@ pub fn conceal(
             &revealed,
             &mut conceals,
             &mut table_extra,
+            &mut table_lines,
         );
     }
     conceals.extend(table_extra);
     sort_and_dedup(&mut conceals);
     images.sort_unstable_by_key(|image| image.start);
     images.dedup_by_key(|image| image.start);
-    Concealed { conceals, images }
+    let wraps = line_wraps(text, &conceals, table_lines, indents, &repeats);
+    Concealed {
+        conceals,
+        images,
+        wraps,
+    }
+}
+
+/// The [`LineWrap`]s of `table_lines` (never wrapped) and of the lines with `indents`.
+fn line_wraps(
+    text: RopeSlice,
+    conceals: &[Conceal],
+    table_lines: Vec<usize>,
+    mut indents: Vec<usize>,
+    repeats: &[usize],
+) -> Vec<LineWrap> {
+    let line_range = |line: usize| text.line_to_char(line)..line_end_char_index(&text, line);
+    let mut wraps: Vec<LineWrap> = table_lines
+        .into_iter()
+        .map(|line| LineWrap {
+            range: line_range(line),
+            kind: LineWrapKind::Never,
+        })
+        .collect();
+
+    // Wrapped rows start below the text after the last indent node of the line, with the
+    // repeated conceals (block quote bars) before it drawn again and the rest blank.
+    indents.sort_unstable();
+    indents.dedup();
+    let mut idx = 0;
+    while idx < indents.len() {
+        let line = text.char_to_line(indents[idx]);
+        let range = line_range(line);
+        while indents.get(idx + 1).is_some_and(|&end| end <= range.end) {
+            idx += 1;
+        }
+        let mut end = indents[idx].min(range.end);
+        idx += 1;
+        if wraps.iter().any(|wrap| wrap.range == range) {
+            continue;
+        }
+        while end < range.end && text.char(end) == ' ' {
+            end += 1;
+        }
+        if let Some(prefix) = wrap_prefix(text, range.start..end, conceals, repeats) {
+            wraps.push(LineWrap {
+                range,
+                kind: LineWrapKind::Prefix(prefix.into()),
+            });
+        }
+    }
+    wraps.sort_unstable_by_key(|wrap| wrap.range.start);
+    wraps
+}
+
+/// The text `range` is displayed as with `conceals` applied, with everything but the
+/// replacements of `repeats` blanked out. `None` if there is nothing to it, or a tab whose
+/// width depends on where it is drawn.
+fn wrap_prefix(
+    text: RopeSlice,
+    range: Range<usize>,
+    conceals: &[Conceal],
+    repeats: &[usize],
+) -> Option<String> {
+    let mut idx = conceals.partition_point(|conceal| conceal.start < range.start);
+    let mut pos = range.start;
+    let mut prefix = String::new();
+    let blank = |prefix: &mut String, width: usize| prefix.extend(std::iter::repeat_n(' ', width));
+    for grapheme in text.slice(range.clone()).graphemes() {
+        let len = grapheme.len_chars();
+        if let Some(conceal) = conceals.get(idx).filter(|conceal| conceal.start == pos) {
+            if repeats.contains(&pos) {
+                prefix.push_str(&conceal.replacement);
+            } else {
+                blank(&mut prefix, str_width(&conceal.replacement));
+            }
+            idx += 1;
+        } else if conceals
+            .get(idx.wrapping_sub(1))
+            .is_some_and(|conceal| conceal.start <= pos && pos < conceal.end)
+        {
+            // hidden
+        } else if grapheme == "\t" {
+            return None;
+        } else {
+            blank(&mut prefix, grapheme_width(&Cow::from(grapheme)));
+        }
+        pos += len;
+    }
+    (!prefix.is_empty()).then_some(prefix)
 }
 
 /// Runs the conceal query over `lines`: the hidden ranges, sorted and non-overlapping, and
@@ -118,7 +230,7 @@ fn query_conceals<'tree>(
     lines: Range<usize>,
     revealed: &dyn Fn(usize) -> bool,
     mut images: Option<&mut Vec<ConcealImage>>,
-) -> (Vec<Conceal>, Vec<Node<'tree>>) {
+) -> QueryMatches<'tree> {
     let len_lines = text.len_lines();
     let start_byte = text.line_to_byte(lines.start) as u32;
     let end_byte = if lines.end >= len_lines {
@@ -129,6 +241,8 @@ fn query_conceals<'tree>(
 
     let mut conceals = Vec::new();
     let mut tables: Vec<Node<'tree>> = Vec::new();
+    let mut indents = Vec::new();
+    let mut repeats = Vec::new();
     let mut iter = syntax.query_iter::<_, (), _>(
         text,
         |lang| loader.conceal_query(lang).map(|query| &query.query),
@@ -156,6 +270,14 @@ fn query_conceals<'tree>(
                     start,
                     path: text.slice(start..end).to_string(),
                 });
+            }
+            continue;
+        }
+        if query.is_indent(mat.capture) {
+            let end = text.byte_to_char(mat.node.end_byte() as usize);
+            let line = text.char_to_line(end.saturating_sub(1));
+            if lines.contains(&line) {
+                indents.push(end);
             }
             continue;
         }
@@ -187,12 +309,20 @@ fn query_conceals<'tree>(
         if end > line_end_char_index(&text, line) || revealed(line) {
             continue;
         }
+        if query.repeats(mat.pattern) {
+            repeats.push(start);
+        }
         conceals.push(Conceal::new(start, end, query.replacement(mat.pattern)));
     }
     drop(iter);
 
     sort_and_dedup(&mut conceals);
-    (conceals, tables)
+    QueryMatches {
+        conceals,
+        tables,
+        indents,
+        repeats,
+    }
 }
 
 /// Injected layers are visited after their parent, so matches are not in document order.
@@ -316,7 +446,8 @@ fn str_width(s: &str) -> usize {
 /// cell text) or on the `│` before it (before the cell text), so that the replacement's
 /// first grapheme, which takes the highlight of the hidden text, is the visible one.
 /// `conceals` must be sorted; padding may be added to them in place and new conceals are
-/// pushed to `extra`.
+/// pushed to `extra`. The concealed rows are pushed to `no_wrap`: wrapping one would break
+/// the columns up, so they are clipped at the edge of the view instead.
 #[allow(clippy::too_many_arguments)]
 fn table_conceals(
     syntax: &Syntax,
@@ -327,6 +458,7 @@ fn table_conceals(
     revealed: &dyn Fn(usize) -> bool,
     conceals: &mut [Conceal],
     extra: &mut Vec<Conceal>,
+    no_wrap: &mut Vec<usize>,
 ) {
     let rows: Vec<TableRow> = table
         .children()
@@ -367,7 +499,10 @@ fn table_conceals(
     // columns stay put when the cursor moves through the table.
     let first_line = rows.first().map_or(0, |row| row.line);
     let last_line = rows.last().map_or(0, |row| row.line);
-    let (table_conceals, _) = query_conceals(
+    let QueryMatches {
+        conceals: table_conceals,
+        ..
+    } = query_conceals(
         syntax,
         text,
         loader,
@@ -398,6 +533,7 @@ fn table_conceals(
         if !lines.contains(&row.line) || revealed(row.line) {
             continue;
         }
+        no_wrap.push(row.line);
         if row.delimiter {
             for (col, cell) in row.cells.iter().enumerate() {
                 let width = widths.get(col).copied().unwrap_or(0).max(1);
@@ -677,5 +813,61 @@ mod test {
             images,
             [(0, "a.png"), (0, "<b c.png>"), (2, "https://x.y/c.png")]
         );
+    }
+
+    /// `(line, prefix)` of the wrapped lines, `None` for a line that is never wrapped.
+    fn markdown_wraps(src: &str, revealed: &[usize]) -> Vec<(usize, Option<String>)> {
+        let text = Rope::from(src);
+        let language = LOADER.language_for_name("markdown").unwrap();
+        let syntax = Syntax::new(text.slice(..), language, &LOADER).unwrap();
+        let lines = text.len_lines();
+        conceal(&syntax, text.slice(..), &LOADER, 0..lines, |line| {
+            revealed.contains(&line)
+        })
+        .wraps
+        .into_iter()
+        .map(|wrap| {
+            let line = text.char_to_line(wrap.range.start);
+            match wrap.kind {
+                LineWrapKind::Never => (line, None),
+                LineWrapKind::Prefix(prefix) => (line, Some(prefix.to_string())),
+            }
+        })
+        .collect()
+    }
+
+    #[test]
+    fn table_rows_are_not_wrapped() {
+        let src = "| a | b |\n|---|---|\n| c | d |\n";
+        assert_eq!(markdown_wraps(src, &[]), [(0, None), (1, None), (2, None)]);
+        // a revealed row shows its source, which may wrap
+        assert_eq!(markdown_wraps(src, &[1]), [(0, None), (2, None)]);
+    }
+
+    #[test]
+    fn list_items_wrap_below_their_text() {
+        assert_eq!(
+            markdown_wraps("- item\n  - nested\n- [x] done\n1. first\n", &[]),
+            [
+                (0, Some("  ".into())),
+                (1, Some("    ".into())),
+                (2, Some("      ".into())),
+                (3, Some("   ".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn block_quotes_repeat_their_bar() {
+        assert_eq!(
+            markdown_wraps("> quote\n> more\n> - item\n", &[]),
+            [
+                (0, Some("│ ".into())),
+                (1, Some("│ ".into())),
+                (2, Some("│   ".into())),
+            ]
+        );
+        // a revealed line wraps below its text but draws no bar, as nothing is concealed
+        assert_eq!(markdown_wraps("> quote\n", &[0]), [(0, Some("  ".into()))]);
     }
 }

@@ -107,6 +107,29 @@ impl Conceal {
     }
 }
 
+/// How the rows of one document line are soft-wrapped, overriding the defaults.
+///
+/// Computed per view alongside [`Conceal`]s, see [`crate::conceal`]. Only has an effect when
+/// soft-wrap is enabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineWrap {
+    /// The chars of the line (without its line break).
+    pub range: Range<usize>,
+    pub kind: LineWrapKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineWrapKind {
+    /// The line is never wrapped: it runs past the edge of the view and is clipped there,
+    /// for a line whose layout wrapping would break, such as a table row.
+    Never,
+    /// Wrapped rows start with this text instead of the line's indentation, so that they
+    /// line up below the text of a list item and repeat the bars of a block quote. Plain
+    /// text that is part of no other annotation; it is drawn in the highlight given to
+    /// [`TextAnnotations::add_line_wraps`].
+    Prefix(Tendril),
+}
+
 /// Line annotations allow inserting virtual text lines between normal text
 /// lines.  These lines can be filled with text in the rendering code as their
 /// contents have no effect beyond visual appearance.
@@ -316,6 +339,9 @@ pub struct TextAnnotations<'a> {
     conceals: &'a [Conceal],
     /// Index of the next conceal the formatter has not passed yet
     conceal_idx: Cell<usize>,
+    /// Sorted by line. See [`TextAnnotations::add_line_wraps`].
+    line_wraps: &'a [LineWrap],
+    line_wrap_highlight: Option<Highlight>,
 }
 
 impl Debug for TextAnnotations<'_> {
@@ -325,6 +351,7 @@ impl Debug for TextAnnotations<'_> {
             .field("overlays", &self.overlays)
             .field("folds", &self.folds)
             .field("conceals", &self.conceals)
+            .field("line_wraps", &self.line_wraps)
             .finish_non_exhaustive()
     }
 }
@@ -436,6 +463,36 @@ impl<'a> TextAnnotations<'a> {
     pub fn add_conceals(&mut self, conceals: &'a [Conceal]) -> &mut Self {
         self.conceals = conceals;
         self
+    }
+
+    /// Change how some lines are soft-wrapped, see [`LineWrap`]. The wraps **must be sorted**
+    /// and **must not overlap**. `highlight` is used for [`LineWrapKind::Prefix`] text.
+    pub fn add_line_wraps(
+        &mut self,
+        line_wraps: &'a [LineWrap],
+        highlight: Option<Highlight>,
+    ) -> &mut Self {
+        self.line_wraps = line_wraps;
+        self.line_wrap_highlight = highlight;
+        self
+    }
+
+    /// The wrap of the line that contains `char_idx`, if it has one.
+    pub(crate) fn line_wrap_at(&self, char_idx: usize) -> Option<&LineWrapKind> {
+        if self.line_wraps.is_empty() {
+            return None;
+        }
+        let idx = self
+            .line_wraps
+            .partition_point(|wrap| wrap.range.end < char_idx);
+        self.line_wraps
+            .get(idx)
+            .filter(|wrap| wrap.range.start <= char_idx)
+            .map(|wrap| &wrap.kind)
+    }
+
+    pub(crate) fn line_wrap_highlight(&self) -> Option<Highlight> {
+        self.line_wrap_highlight
     }
 
     /// Returns the conceal that starts at `char_idx`.

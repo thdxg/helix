@@ -1646,6 +1646,8 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
                 }
             };
             let conceals = concealed.conceals;
+            let wraps = concealed.wraps;
+            let wrap_highlight = helix_view::view::line_wrap_highlight(&cx.editor.theme);
             // Images below their lines, sized for the preview.
             let image_blocks = helix_view::inline_image::layout(
                 &helix_view::inline_image::resolve(
@@ -1659,6 +1661,7 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
             let annotations = || {
                 let mut annotations = TextAnnotations::default();
                 annotations.add_conceals(&conceals);
+                annotations.add_line_wraps(&wraps, wrap_highlight);
                 if !image_blocks.is_empty() {
                     annotations.add_line_annotation(Box::new(
                         helix_view::inline_image::ImageLines::new(image_blocks.clone()),

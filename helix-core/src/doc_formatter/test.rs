@@ -1,6 +1,8 @@
 use crate::doc_formatter::{DocumentFormatter, TextFormat};
 use crate::fold::{FoldSpan, Folds};
-use crate::text_annotations::{Conceal, InlineAnnotation, Overlay, TextAnnotations};
+use crate::text_annotations::{
+    Conceal, InlineAnnotation, LineWrap, LineWrapKind, Overlay, TextAnnotations,
+};
 use crate::Rope;
 
 impl TextFormat {
@@ -473,4 +475,91 @@ fn conceal_inside_fold_is_skipped() {
         DocumentFormatter::new_at_prev_checkpoint(text.slice(..), &text_fmt, &annotations, 0)
             .collect_to_str();
     assert_eq!(rendered, "a … 1 line \nc \n ");
+}
+
+fn line_wrap_rows(text: &str, wraps: &[LineWrap]) -> Vec<String> {
+    let mut annotations = TextAnnotations::default();
+    annotations.add_line_wraps(wraps, None);
+    let text_fmt = TextFormat::new_test(true);
+    let mut rows: Vec<String> = Vec::new();
+    for grapheme in
+        DocumentFormatter::new_at_prev_checkpoint(text.into(), &text_fmt, &annotations, 0)
+    {
+        let row = grapheme.visual_pos.row;
+        while rows.len() <= row {
+            rows.push(String::new());
+        }
+        let line = &mut rows[row];
+        while line.chars().count() < grapheme.visual_pos.col {
+            line.push('.');
+        }
+        line.push_str(&grapheme.raw.to_string());
+    }
+    rows
+}
+
+#[test]
+fn line_wrap_never() {
+    // the first line runs past the viewport (17 columns), the second wraps as usual
+    let text = "| a | b | c | d | e | f |\nsome text that wraps around";
+    let wraps = [LineWrap {
+        range: 0..25,
+        kind: LineWrapKind::Never,
+    }];
+    assert_eq!(
+        line_wrap_rows(text, &wraps),
+        [
+            "| a | b | c | d | e | f | ",
+            "some text that ",
+            "wraps around "
+        ]
+    );
+}
+
+#[test]
+fn line_wrap_prefix() {
+    // wrapped rows start with the prefix in place of the indentation (words longer than
+    // `max_wrap`, 3 here, are split at the edge as usual)
+    let text = "> quoted text that wraps around twice or so\nnext";
+    let wraps = [LineWrap {
+        range: 0..43,
+        kind: LineWrapKind::Prefix("│ ".into()),
+    }];
+    assert_eq!(
+        line_wrap_rows(text, &wraps),
+        [
+            "> quoted text ",
+            "│ that wraps arou",
+            "│ nd twice or so ",
+            "next "
+        ]
+    );
+}
+
+#[test]
+fn line_wrap_prefix_is_virtual() {
+    let text = "- item that wraps around\n";
+    let wraps = [LineWrap {
+        range: 0..24,
+        kind: LineWrapKind::Prefix("  ".into()),
+    }];
+    let mut annotations = TextAnnotations::default();
+    annotations.add_line_wraps(&wraps, None);
+    let text_fmt = TextFormat::new_test(true);
+    let graphemes: Vec<_> =
+        DocumentFormatter::new_at_prev_checkpoint(text.into(), &text_fmt, &annotations, 0)
+            .collect();
+    // the prefix takes no document chars: every char is yielded once, in order
+    let doc_chars: Vec<usize> = graphemes
+        .iter()
+        .filter(|grapheme| !grapheme.is_virtual())
+        .map(|grapheme| grapheme.char_idx)
+        .collect();
+    assert_eq!(doc_chars, (0..=text.chars().count()).collect::<Vec<_>>());
+    assert!(
+        graphemes
+            .iter()
+            .any(|grapheme| grapheme.is_virtual()
+                && grapheme.visual_pos == crate::Position::new(1, 0))
+    );
 }

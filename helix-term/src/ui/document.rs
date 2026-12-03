@@ -95,6 +95,12 @@ pub fn render_text(
         syntax_style: renderer.text_style,
         overlay_style: Style::default(),
     };
+    // With soft-wrap on, a line only runs past the edge of the view when it is never wrapped
+    // (`LineWrapKind::Never`, a table row): its rows are marked as clipped.
+    let overflow_style = text_fmt
+        .soft_wrap
+        .then(|| renderer.text_style.patch(theme.get("ui.virtual.wrap")));
+    let mut clipped_row = None;
 
     loop {
         let Some(mut grapheme) = formatter.next() else {
@@ -176,6 +182,18 @@ pub fn render_text(
             grapheme.visual_pos,
         );
         last_line_end = grapheme.visual_pos.col + grapheme_width;
+
+        if let Some(style) = overflow_style {
+            let row = grapheme.visual_pos.row;
+            if clipped_row != Some(row)
+                && grapheme.raw != Grapheme::Newline
+                && !grapheme.source.is_eof()
+                && last_line_end > renderer.offset.col + renderer.viewport.width as usize
+            {
+                clipped_row = Some(row);
+                renderer.draw_overflow_marker(row, style);
+            }
+        }
     }
 
     renderer.draw_indent_guides(last_line_indent_level, last_line_pos.visual_line);
@@ -439,6 +457,20 @@ impl<'a> TextRenderer<'a> {
     fn surface_row(&self, y: u16) -> Option<u16> {
         let row = (y as usize).checked_sub(self.offset.row)?;
         (row < self.viewport.height as usize).then(|| self.viewport.y + row as u16)
+    }
+
+    /// Marks visual row `y` (see [`Self::surface_row`]) as going on past the right edge of
+    /// the view.
+    fn draw_overflow_marker(&mut self, y: usize, style: Style) {
+        let Some(y) = u16::try_from(y).ok().and_then(|y| self.surface_row(y)) else {
+            return;
+        };
+        let Some(x) = (self.viewport.x + self.viewport.width).checked_sub(1) else {
+            return;
+        };
+        if self.viewport.width > 0 {
+            self.surface.set_string(x, y, "…", style);
+        }
     }
 
     pub fn set_string(&mut self, x: u16, y: u16, string: &str, style: Style) {

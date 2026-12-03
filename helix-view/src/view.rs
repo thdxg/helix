@@ -479,6 +479,11 @@ impl View {
         if !conceals.is_empty() {
             text_annotations.add_conceals(conceals);
         }
+        let wraps = doc.line_wraps(self.id);
+        if !wraps.is_empty() {
+            let style = theme.and_then(line_wrap_highlight);
+            text_annotations.add_line_wraps(wraps, style);
+        }
 
         if let Some(labels) = doc.jump_labels.get(&self.id) {
             let style = theme.and_then(|t| t.find_highlight("ui.virtual.jump-label"));
@@ -737,6 +742,15 @@ impl View {
         self.sync_changes(doc);
         self.jumps.push(jump);
     }
+}
+
+/// The highlight of the text repeated at the start of soft-wrapped rows of a concealed line,
+/// such as a block quote's bar: that of the markers it stands for.
+pub fn line_wrap_highlight(theme: &Theme) -> Option<helix_core::syntax::Highlight> {
+    theme
+        .find_highlight_exact("punctuation.special")
+        .or_else(|| theme.find_highlight("markup.quote"))
+        .or_else(|| theme.find_highlight("ui.virtual.wrap"))
 }
 
 #[cfg(test)]

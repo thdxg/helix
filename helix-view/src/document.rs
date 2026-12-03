@@ -143,6 +143,8 @@ struct ConcealCache {
     /// The document lines (end exclusive) the conceals were computed for, sorted.
     windows: Vec<std::ops::Range<usize>>,
     conceals: Vec<Conceal>,
+    /// How lines are soft-wrapped, sorted, see [`conceal::Concealed::wraps`].
+    wraps: Vec<helix_core::text_annotations::LineWrap>,
     /// The images drawn below their lines, see [`crate::inline_image`].
     images: Vec<crate::inline_image::ImageRef>,
 }
@@ -1586,12 +1588,14 @@ impl Document {
         let loader = self.syn_loader.load();
         let mut conceals = Vec::new();
         let mut images = Vec::new();
+        let mut wraps = Vec::new();
         for window in &windows {
             let concealed = conceal::conceal(syntax, text, &loader, window.clone(), |line| {
                 revealed.iter().any(|lines| lines.contains(&line))
             });
             conceals.extend(concealed.conceals);
             images.extend(concealed.images);
+            wraps.extend(concealed.wraps);
         }
         let images = crate::inline_image::resolve(text, self.path(), &images);
         self.conceals.insert(
@@ -1601,9 +1605,17 @@ impl Document {
                 selection: selection.clone(),
                 windows,
                 conceals,
+                wraps,
                 images,
             },
         );
+    }
+
+    /// How `view_id` soft-wraps lines while concealed, sorted. See [`Self::update_conceals`].
+    pub fn line_wraps(&self, view_id: ViewId) -> &[helix_core::text_annotations::LineWrap] {
+        self.conceals
+            .get(&view_id)
+            .map_or(&[], |cache| cache.wraps.as_slice())
     }
 
     /// The images `view_id` draws below their lines, in document order. See
