@@ -90,6 +90,17 @@ pub fn render_text(
     let mut last_line_end = 0;
     let mut is_in_indent_area = true;
     let mut last_line_indent_level = 0;
+    // The rows a line is soft-wrapped into get no deeper indent guides than its first row:
+    // a hanging indent (such as below the text of a list item) is not indentation.
+    let mut line_indent_level = None;
+    let mut guide_level = |pos: LinePos, level: usize| {
+        if pos.first_visual_line {
+            line_indent_level = Some(level);
+            level
+        } else {
+            line_indent_level.map_or(level, |indent: usize| level.min(indent))
+        }
+    };
     let mut reached_view_top = false;
     let mut last_grapheme_style = GraphemeStyle {
         syntax_style: renderer.text_style,
@@ -130,7 +141,10 @@ pub fn render_text(
             // in that case we don't need to draw indent guides/virtual text
             if last_line_pos.doc_line != usize::MAX {
                 // draw indent guides for the last line
-                renderer.draw_indent_guides(last_line_indent_level, last_line_pos.visual_line);
+                renderer.draw_indent_guides(
+                    guide_level(last_line_pos, last_line_indent_level),
+                    last_line_pos.visual_line,
+                );
                 is_in_indent_area = true;
                 decorations.render_virtual_lines(renderer, last_line_pos, last_line_end)
             }
@@ -196,7 +210,10 @@ pub fn render_text(
         }
     }
 
-    renderer.draw_indent_guides(last_line_indent_level, last_line_pos.visual_line);
+    renderer.draw_indent_guides(
+        guide_level(last_line_pos, last_line_indent_level),
+        last_line_pos.visual_line,
+    );
     decorations.render_virtual_lines(renderer, last_line_pos, last_line_end)
 }
 
