@@ -307,6 +307,19 @@ impl EditorView {
                     primary_cursor,
                 });
             }
+            // First, as the rows it draws in are reserved first, see `View::text_annotations`.
+            let table_rows = doc.table_rows(view.id);
+            if !table_rows.is_empty() {
+                let styles = crate::ui::document::syntax_styles(
+                    doc.syntax(),
+                    doc.text().slice(..),
+                    &loader,
+                    theme,
+                    theme.get("ui.text"),
+                    &text_decorations::TableRows::chars(table_rows),
+                );
+                decorations.add_decoration(text_decorations::TableRows::new(table_rows, styles));
+            }
             let width = view.inner_width(doc);
             let config = doc.config.load();
             let enable_cursor_line = view

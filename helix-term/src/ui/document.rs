@@ -200,6 +200,38 @@ pub fn render_text(
     decorations.render_virtual_lines(renderer, last_line_pos, last_line_end)
 }
 
+/// The syntax style of each of `chars` (sorted char indices of `text`), as text is drawn
+/// with it: `base` patched with the highlights at the char.
+pub fn syntax_styles(
+    syntax: Option<&syntax::Syntax>,
+    text: RopeSlice,
+    loader: &syntax::Loader,
+    theme: &Theme,
+    base: Style,
+    chars: &[usize],
+) -> Vec<(usize, Style)> {
+    let (Some(&first), Some(&last)) = (chars.first(), chars.last()) else {
+        return Vec::new();
+    };
+    let len = text.len_chars();
+    let start = text.line_to_char(text.char_to_line(first.min(len)));
+    let end = (last + 1).min(len);
+    let highlighter = syntax.map(|syntax| {
+        let range = text.char_to_byte(start) as u32..text.char_to_byte(end) as u32;
+        syntax.highlighter(text, loader, range)
+    });
+    let mut highlighter = SyntaxHighlighter::new(highlighter, text, theme, base);
+    chars
+        .iter()
+        .map(|&char_idx| {
+            while char_idx >= highlighter.pos {
+                highlighter.advance();
+            }
+            (char_idx, highlighter.style)
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub struct TextRenderer<'a> {
     surface: &'a mut Surface,

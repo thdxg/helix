@@ -37,6 +37,6 @@
 (fenced_code_block_delimiter) @conceal
 (info_string) @conceal
 
-; Tables: the columns are lined up and the pipes drawn as box lines by the editor. Rows are
-; never soft-wrapped: a table wider than the view is clipped at its edge.
+; Tables: the columns are lined up and the pipes drawn as box lines by the editor. A table
+; wider than the view has its cells wrapped inside their columns; rows are never soft-wrapped.
 (pipe_table) @conceal.table

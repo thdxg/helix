@@ -1371,8 +1371,9 @@ impl FoldQuery {
 /// A node captured as `@conceal.image` is the path of an image that is drawn below its line
 /// while the document is concealed. A node captured as `@conceal.indent`, such as a list
 /// marker, has the rows its line is soft-wrapped into start below the text after it (it is
-/// not hidden by itself, capture it as `@conceal` as well for that). Rows of concealed table
-/// lines are never wrapped: they are clipped at the edge of the view.
+/// not hidden by itself, capture it as `@conceal` as well for that). Concealed table rows
+/// are never soft-wrapped: a table wider than the view has the text of its cells wrapped
+/// inside their columns instead, or is clipped at the edge of the view.
 #[derive(Debug)]
 pub struct ConcealQuery {
     pub query: Query,

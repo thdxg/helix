@@ -532,6 +532,14 @@ impl View {
             }
         }
 
+        // The rows below wrapped table rows come first, right below their line: the
+        // decoration that draws them is added first too.
+        let table_rows = doc.table_rows(self.id);
+        if !table_rows.is_empty() {
+            text_annotations
+                .add_line_annotation(Box::new(crate::table_rows::TableRows::new(table_rows)));
+        }
+
         let width = self.inner_width(doc);
         let enable_cursor_line = self
             .diagnostics_handler

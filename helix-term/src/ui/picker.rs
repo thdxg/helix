@@ -1636,17 +1636,29 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
                 let loader = cx.editor.syn_loader.load();
                 match doc.syntax() {
                     Some(syntax) if config.markdown_preview => {
+                        let text_fmt = doc.text_format(inner.width, None);
+                        let wrap_width = text_fmt
+                            .soft_wrap
+                            .then_some(text_fmt.viewport_width as usize);
                         let height = inner.height as usize;
                         let base = range.map_or(0, |(start, _)| start);
                         let slack = height + scroll.unsigned_abs();
                         let lines = base.saturating_sub(slack)..base + slack + height;
-                        conceal::conceal(syntax, doc.text().slice(..), &loader, lines, |_| false)
+                        conceal::conceal(
+                            syntax,
+                            doc.text().slice(..),
+                            &loader,
+                            lines,
+                            wrap_width,
+                            |_| false,
+                        )
                     }
                     _ => Default::default(),
                 }
             };
             let conceals = concealed.conceals;
             let wraps = concealed.wraps;
+            let table_rows = concealed.table_rows;
             let wrap_highlight = helix_view::view::line_wrap_highlight(&cx.editor.theme);
             // Images below their lines, sized for the preview.
             let image_blocks = helix_view::inline_image::layout(
@@ -1662,6 +1674,11 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
                 let mut annotations = TextAnnotations::default();
                 annotations.add_conceals(&conceals);
                 annotations.add_line_wraps(&wraps, wrap_highlight);
+                if !table_rows.is_empty() {
+                    annotations.add_line_annotation(Box::new(
+                        helix_view::table_rows::TableRows::new(&table_rows),
+                    ));
+                }
                 if !image_blocks.is_empty() {
                     annotations.add_line_annotation(Box::new(
                         helix_view::inline_image::ImageLines::new(image_blocks.clone()),
@@ -1829,6 +1846,20 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
 
             let current_line = doc.text().slice(..).char_to_line(offset.anchor);
 
+            if !table_rows.is_empty() {
+                let styles = crate::ui::document::syntax_styles(
+                    doc.syntax(),
+                    doc.text().slice(..),
+                    &cx.editor.syn_loader.load(),
+                    &cx.editor.theme,
+                    cx.editor.theme.get("ui.text"),
+                    &crate::ui::text_decorations::TableRows::chars(&table_rows),
+                );
+                decorations.add_decoration(crate::ui::text_decorations::TableRows::new(
+                    &table_rows,
+                    styles,
+                ));
+            }
             if !image_blocks.is_empty() {
                 decorations.add_decoration(crate::ui::text_decorations::InlineImages::new(
                     image_blocks.clone(),

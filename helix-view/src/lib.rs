@@ -17,6 +17,7 @@ pub mod input;
 pub mod keyboard;
 pub mod media;
 pub mod register;
+pub mod table_rows;
 pub mod theme;
 pub mod tree;
 pub mod view;
