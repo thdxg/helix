@@ -628,6 +628,14 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
     ) {
         // Cut off anything still streaming into the item set being replaced.
         self.version.fetch_add(1, atomic::Ordering::Relaxed);
+        // What changed the items may have changed the directories among them too:
+        // a preview read halfway through a copy lists only half of it.
+        self.preview_cache.retain(|_, preview| {
+            !matches!(
+                preview,
+                CachedPreview::Directory(_) | CachedPreview::NotFound
+            )
+        });
         // Keep the old snapshot: it stays on screen until the new items have
         // been matched, so the list does not blink empty in between.
         self.matcher.restart(false);

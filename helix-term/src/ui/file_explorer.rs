@@ -2,6 +2,7 @@ use std::error::Error as _;
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use helix_core::file_watcher::{Event, EventType, FileSystemDidChange};
@@ -623,35 +624,54 @@ pub(super) fn delete_selected(cx: &mut Context, op: FileOperation<'_>) {
     )
 }
 
-/// Deletes `directory` and everything in it without holding up the editor: a
-/// large tree takes seconds to remove.
+/// Runs `work`, a file operation that can take seconds on a large tree, without
+/// holding up the editor. `finish` turns its result into a status message, back
+/// on the main thread.
 ///
 /// The user is free to do anything in the meantime, including leaving the
 /// explorer, so the result is shown by rereading whichever explorer is open by
-/// then rather than by opening a new one. Quitting waits for the deletion, so
-/// that it never leaves half a tree behind.
-fn delete_directory(cx: &mut Context, directory: PathBuf) {
-    let deletion = tokio::task::spawn_blocking(move || {
-        let result = fs::remove_dir_all(&directory);
-        (directory, result)
-    });
-
+/// then, if it lists any of `changed`, rather than by opening a new one.
+/// Quitting waits for the operation, so that it never leaves half a tree behind.
+fn run_in_background(
+    cx: &mut Context,
+    changed: Vec<PathBuf>,
+    work: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    finish: impl FnOnce(&mut Editor, std::io::Result<()>) -> Result<String, String> + Send + 'static,
+) {
+    let work = tokio::task::spawn_blocking(work);
     let job = Job::with_callback(async move {
-        let (directory, result) = deletion.await?;
+        let result = work.await?;
         let call: Callback = Callback::EditorCompositor(Box::new(move |editor, compositor| {
-            // Even a failed deletion may have removed some of the entries.
-            reload_open_explorer(editor, compositor, |root| directory.starts_with(root));
-            editor.set_result(match result {
-                Ok(()) => Ok(format!("Deleted directory: {}", directory.display())),
-                Err(err) => Err(format!(
-                    "Unable to delete directory {}: {err}",
-                    directory.display()
-                )),
+            let result = finish(editor, result);
+            // Even a failed operation may have got through some of the entries.
+            reload_open_explorer(editor, compositor, |root| {
+                let root = helix_stdx::path::normalize(root);
+                changed
+                    .iter()
+                    .any(|path| helix_stdx::path::normalize(path).starts_with(&root))
             });
+            editor.set_result(result);
         }));
         Ok(call)
     });
     cx.jobs.add(job.wait_before_exiting());
+}
+
+/// Deletes `directory` and everything in it, in the background.
+fn delete_directory(cx: &mut Context, directory: PathBuf) {
+    let to_delete = directory.clone();
+    run_in_background(
+        cx,
+        vec![directory.clone()],
+        move || fs::remove_dir_all(to_delete),
+        move |_editor, result| match result {
+            Ok(()) => Ok(format!("Deleted directory: {}", directory.display())),
+            Err(err) => Err(format!(
+                "Unable to delete directory {}: {err}",
+                directory.display()
+            )),
+        },
+    );
 }
 
 /// Copies the selected file. Directories are not supported.
@@ -832,45 +852,86 @@ fn paste_entry(
         return Some(Err(format!("Unable to read {}: {err}", source.display())));
     }
 
-    let outcome = match mode {
-        // `move_path` renames, tells the language servers about it and follows
-        // any open document to its new path. It falls back to a copy followed by
-        // a delete when the two paths are on different filesystems.
-        ClipboardMode::Cut => cx.editor.move_path(source, destination).map_err(|err| {
-            format!(
-                "Unable to move {} -> {}: {err}",
-                source.display(),
-                destination.display()
-            )
-        }),
-        // Recursive, so that pasting a directory brings its contents along.
-        ClipboardMode::Copy => helix_stdx::path::copy_all(source, destination).map_err(|err| {
-            format!(
-                "Unable to copy {} -> {}: {err}",
-                source.display(),
-                destination.display()
-            )
-        }),
-    };
+    match mode {
+        ClipboardMode::Cut => paste_cut_entry(cx, root, source, destination, cursor, picker_mode),
+        ClipboardMode::Copy => {
+            let message = format!("{} -> {}", source.display(), destination.display());
+            let status = format!("Copying {message}");
+            let (from, to) = (source.to_path_buf(), destination.to_path_buf());
+            run_in_background(
+                cx,
+                vec![destination.to_path_buf()],
+                // Recursive, so that pasting a directory brings its contents along.
+                move || helix_stdx::path::copy_all(&from, &to),
+                move |_editor, result| match result {
+                    Ok(()) => Ok(format!("Copied {message}")),
+                    Err(err) => Err(format!("Unable to copy {message}: {err}")),
+                },
+            );
+            Some(Ok(status))
+        }
+    }
+}
 
-    if let Err(err) = outcome {
-        return Some(Err(err));
+/// Moves a cut entry to where it is pasted, telling the language servers about
+/// it and following an open document to its new path.
+///
+/// That is a rename, and immediate, unless the two paths are on different
+/// filesystems: then the entry is copied across and deleted in the background.
+fn paste_cut_entry(
+    cx: &mut Context,
+    root: PathBuf,
+    source: &Path,
+    destination: &Path,
+    cursor: u32,
+    picker_mode: PickerMode,
+) -> OpResult {
+    let message = format!("{} -> {}", source.display(), destination.display());
+
+    if let Some(pending) = cx.editor.begin_move(source, destination) {
+        match pending.rename() {
+            Ok(()) => cx.editor.finish_move(&pending),
+            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+                // Spent now rather than once the move is done, so that pasting
+                // again in the meantime cannot start a second move of the entry.
+                consume_pasted_entry(cx.editor, source);
+
+                let status = format!("Moving {message}");
+                let source = source.to_path_buf();
+                let pending = Arc::new(pending);
+                let to_move = pending.clone();
+                run_in_background(
+                    cx,
+                    vec![source.clone(), destination.to_path_buf()],
+                    move || to_move.copy_across(),
+                    move |editor, result| match result {
+                        Ok(()) => {
+                            editor.finish_move(&pending);
+                            Ok(format!("Moved {message}"))
+                        }
+                        Err(err) => {
+                            // Staged again for another try, unless the user has
+                            // staged something else since.
+                            editor
+                                .explorer_clipboard
+                                .get_or_insert_with(|| ExplorerClipboard {
+                                    paths: vec![source],
+                                    mode: ClipboardMode::Cut,
+                                });
+                            Err(format!("Unable to move {message}: {err}"))
+                        }
+                    },
+                );
+                return Some(Ok(status));
+            }
+            Err(err) => return Some(Err(format!("Unable to move {message}: {err}"))),
+        }
     }
 
     consume_pasted_entry(cx.editor, source);
-
-    let verb = match mode {
-        ClipboardMode::Cut => "Moved",
-        ClipboardMode::Copy => "Copied",
-    };
-
     refresh_file_explorer(cursor, picker_mode, cx, root);
 
-    Some(Ok(format!(
-        "{verb} {} -> {}",
-        source.display(),
-        destination.display()
-    )))
+    Some(Ok(format!("Moved {message}")))
 }
 
 /// Pastes whatever [`cut_selected`] or [`copy_selected_to_clipboard`] staged

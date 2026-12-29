@@ -1468,6 +1468,38 @@ impl ExplorerClipboard {
     }
 }
 
+/// A move that [`Editor::begin_move`] has announced and [`Editor::finish_move`]
+/// has yet to follow up on.
+#[derive(Debug)]
+pub struct PendingMove {
+    old_path: PathBuf,
+    new_path: PathBuf,
+    /// Whether the file watcher covered `old_path` while it still existed.
+    old_path_watched: bool,
+}
+
+impl PendingMove {
+    /// Renames the entry. Fails with [`io::ErrorKind::CrossesDevices`] when the
+    /// two paths are on different filesystems, for which there is
+    /// [`Self::copy_across`].
+    pub fn rename(&self) -> io::Result<()> {
+        if self.old_path.exists() {
+            fs::rename(&self.old_path, &self.new_path)?;
+        }
+        Ok(())
+    }
+
+    /// Copies the tree across and deletes the original, which is what `mv` falls
+    /// back to when `rename(2)` cannot move an entry between filesystems: easy
+    /// to hit moving something out of a mounted volume or a `tmpfs`.
+    ///
+    /// Takes as long as the tree is large, unlike [`Self::rename`].
+    pub fn copy_across(&self) -> io::Result<()> {
+        helix_stdx::path::copy_all(&self.old_path, &self.new_path)?;
+        helix_stdx::path::remove_all(&self.old_path)
+    }
+}
+
 pub struct Editor {
     /// Current editing mode.
     pub mode: Mode,
@@ -1875,10 +1907,28 @@ impl Editor {
     /// moves/renames a path, invoking any event handlers (currently only lsp)
     /// and calling `set_doc_path` if the file is open in the editor
     pub fn move_path(&mut self, old_path: &Path, new_path: &Path) -> io::Result<()> {
+        let Some(pending) = self.begin_move(old_path, new_path) else {
+            return Ok(());
+        };
+        match pending.rename() {
+            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => pending.copy_across()?,
+            result => result?,
+        }
+        self.finish_move(&pending);
+        Ok(())
+    }
+
+    /// The part of [`Self::move_path`] that comes before the filesystem is
+    /// touched. Returns `None` when the two paths are the same and there is
+    /// nothing to move.
+    ///
+    /// Split out for callers that carry out a slow move in the background: they
+    /// do the moving themselves and then call [`Self::finish_move`].
+    pub fn begin_move(&mut self, old_path: &Path, new_path: &Path) -> Option<PendingMove> {
         let new_path = canonicalize(new_path);
         // sanity check
         if old_path == new_path {
-            return Ok(());
+            return None;
         }
         let is_dir = old_path.is_dir();
         // `is_watching` canonicalizes via the filesystem, which fails once `old_path`
@@ -1906,23 +1956,24 @@ impl Editor {
             }
         }
 
-        if old_path.exists() {
-            match fs::rename(old_path, &new_path) {
-                Ok(()) => (),
-                // `rename(2)` cannot move an entry between filesystems, which is
-                // easy to hit moving something out of a mounted volume or a
-                // `tmpfs`. Copy the tree across and delete the original instead,
-                // which is what `mv` falls back to.
-                Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-                    helix_stdx::path::copy_all(old_path, &new_path)?;
-                    helix_stdx::path::remove_all(old_path)?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        Some(PendingMove {
+            old_path: old_path.to_path_buf(),
+            new_path,
+            old_path_watched,
+        })
+    }
+
+    /// The part of [`Self::move_path`] that comes after the entry has moved:
+    /// follows an open document to its new path and tells the language servers.
+    pub fn finish_move(&mut self, pending: &PendingMove) {
+        let PendingMove {
+            old_path,
+            new_path,
+            old_path_watched,
+        } = pending;
 
         if let Some(doc) = self.document_by_path(old_path) {
-            self.set_doc_path(doc.id(), &new_path);
+            self.set_doc_path(doc.id(), new_path);
         }
         let is_dir = new_path.is_dir();
         for ls in self.language_servers.iter_clients() {
@@ -1931,21 +1982,20 @@ impl Editor {
             if !ls.is_initialized() {
                 continue;
             }
-            ls.did_rename(old_path, &new_path, is_dir);
+            ls.did_rename(old_path, new_path, is_dir);
         }
 
         if !old_path_watched {
             self.language_servers
                 .file_event_handler
-                .file_changed(old_path.to_owned());
+                .file_changed(old_path.clone());
         }
         // `new_path` exists after the rename, so `is_watching` can be evaluated here.
-        if !self.file_watcher.is_watching(&new_path) {
+        if !self.file_watcher.is_watching(new_path) {
             self.language_servers
                 .file_event_handler
-                .file_changed(new_path);
+                .file_changed(new_path.clone());
         }
-        Ok(())
     }
 
     pub fn create_path(&mut self, path: &Path, is_dir: bool) -> io::Result<()> {
