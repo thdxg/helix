@@ -16,8 +16,8 @@ use tui::text::Span;
 
 use crate::{
     alt,
-    compositor::Context,
-    job::{self, Callback},
+    compositor::{Compositor, Context},
+    job::{self, Callback, Job},
     key,
 };
 
@@ -604,16 +604,9 @@ pub(super) fn delete_selected(cx: &mut Context, op: FileOperation<'_>) {
             };
 
             if metadata.is_dir() {
-                if let Err(err) = fs::remove_dir_all(to_delete) {
-                    return Some(Err(format!(
-                        "Unable to delete directory {}: {err}",
-                        to_delete.display()
-                    )));
-                }
+                delete_directory(cx, to_delete.to_path_buf());
 
-                refresh_file_explorer(cursor, picker_mode, cx, root);
-
-                return Some(Ok(format!("Deleted directory: {}", to_delete.display())));
+                return Some(Ok(format!("Deleting directory: {}", to_delete.display())));
             }
 
             if let Err(err) = fs::remove_file(to_delete) {
@@ -628,6 +621,37 @@ pub(super) fn delete_selected(cx: &mut Context, op: FileOperation<'_>) {
             Some(Ok(format!("Deleted file: {}", to_delete.display())))
         },
     )
+}
+
+/// Deletes `directory` and everything in it without holding up the editor: a
+/// large tree takes seconds to remove.
+///
+/// The user is free to do anything in the meantime, including leaving the
+/// explorer, so the result is shown by rereading whichever explorer is open by
+/// then rather than by opening a new one. Quitting waits for the deletion, so
+/// that it never leaves half a tree behind.
+fn delete_directory(cx: &mut Context, directory: PathBuf) {
+    let deletion = tokio::task::spawn_blocking(move || {
+        let result = fs::remove_dir_all(&directory);
+        (directory, result)
+    });
+
+    let job = Job::with_callback(async move {
+        let (directory, result) = deletion.await?;
+        let call: Callback = Callback::EditorCompositor(Box::new(move |editor, compositor| {
+            // Even a failed deletion may have removed some of the entries.
+            reload_open_explorer(editor, compositor, |root| directory.starts_with(root));
+            editor.set_result(match result {
+                Ok(()) => Ok(format!("Deleted directory: {}", directory.display())),
+                Err(err) => Err(format!(
+                    "Unable to delete directory {}: {err}",
+                    directory.display()
+                )),
+            });
+        }));
+        Ok(call)
+    });
+    cx.jobs.add(job.wait_before_exiting());
 }
 
 /// Copies the selected file. Directories are not supported.
@@ -1191,6 +1215,33 @@ fn affects_listing(root: &Path, event: &Event) -> bool {
         && event.path.as_std_path().starts_with(root)
 }
 
+/// Rereads the open explorer in place, if there is one and `affected` holds for
+/// the directory it is showing.
+fn reload_open_explorer(
+    editor: &mut Editor,
+    compositor: &mut Compositor,
+    affected: impl FnOnce(&Path) -> bool,
+) {
+    let Some(Overlay {
+        content: picker, ..
+    }) = compositor.find::<Overlay<FileExplorer>>()
+    else {
+        return;
+    };
+    let root = picker.editor_data().0.clone();
+    if !affected(&root) {
+        return;
+    }
+    let Ok(content) = explorer_rows(&root, editor) else {
+        return;
+    };
+    // Nobody asked for this reread, so it must not move the user: the cursor
+    // stays on the entry it was on, wherever the new listing puts it, and only
+    // follows the rows when that entry is one of the ones that just went away.
+    let selected = picker.selection().map(|(path, _, _)| path.clone());
+    picker.replace_options(content, |(path, _, _)| Some(path) == selected.as_ref());
+}
+
 /// Rereads the open explorer when an entry appears in or disappears from the
 /// tree below it, so that a `touch`, a `git checkout` or another editor's save
 /// shows up without the user having to leave the directory and come back.
@@ -1218,31 +1269,14 @@ pub(crate) fn register_hooks() {
             return Ok(());
         }
         job::dispatch_blocking(move |editor, compositor| {
-            let Some(Overlay {
-                content: picker, ..
-            }) = compositor.find::<Overlay<FileExplorer>>()
-            else {
-                return;
-            };
-            let root = picker.editor_data().0.clone();
-            // The watcher resolves every symlink in the paths it reports, which
-            // a root the user navigated to need not have resolved.
-            let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-            if !fs_events
-                .iter()
-                .any(|fs_event| affects_listing(&canonical_root, fs_event))
-            {
-                return;
-            }
-            let Ok(content) = explorer_rows(&root, editor) else {
-                return;
-            };
-            // Nobody asked for this reread, so it must not move the user: the
-            // cursor stays on the entry it was on, wherever the new listing puts
-            // it, and only follows the rows when that entry is one of the ones
-            // that just went away.
-            let selected = picker.selection().map(|(path, _, _)| path.clone());
-            picker.replace_options(content, |(path, _, _)| Some(path) == selected.as_ref());
+            reload_open_explorer(editor, compositor, |root| {
+                // The watcher resolves every symlink in the paths it reports,
+                // which a root the user navigated to need not have resolved.
+                let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                fs_events
+                    .iter()
+                    .any(|fs_event| affects_listing(&canonical_root, fs_event))
+            });
         });
         Ok(())
     });
